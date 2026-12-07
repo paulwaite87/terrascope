@@ -245,6 +245,12 @@
         #legend-stack.legends-hidden .legend-slot {
             display: none;
         }
+        /* #legend-stack is click-through so it never blocks the map; a legend that carries
+           interactive content (disease_outbreaks.js's expandable "Not on the map" section)
+           must opt back in, or its clicks fall through to the globe. */
+        .legend-slot details {
+            pointer-events: auto;
+        }
         #legend-toggle {
             background: rgba(0, 0, 0, 0.6);
             color: white;
