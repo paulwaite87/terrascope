@@ -143,10 +143,13 @@ class StormsCollector(CollectorBase):
         return changed
 
     def _get_file_list(self, directory_url):
+        """Hrefs of the .dat/.fst files in an ATCF directory listing -- [] for a healthy
+        listing with none, None when the listing couldn't be fetched or read (callers
+        must tell "no storms" from "source down")."""
         r = self._get(directory_url, timeout=10)
         if r is None:
             logger.debug(f"Storms: failed to list {directory_url}.")
-            return []
+            return None
         try:
             soup = BeautifulSoup(r.text, "html.parser")
             return [
@@ -156,7 +159,7 @@ class StormsCollector(CollectorBase):
             ]
         except Exception as e:
             logger.debug(f"Storms: failed to list {directory_url}: {e}")
-            return []
+            return None
 
     def _parse_latlon(self, lat_str, lon_str):
         lat_val = float(lat_str[:-1]) * 0.1
@@ -377,6 +380,21 @@ class StormsCollector(CollectorBase):
         return [], []
 
     def collect(self) -> None:
+        """Run a full pass, then raise if a required source was unreachable.
+
+        The driver records a run as successful whenever collect() returns, and the Data
+        Status page's freshness dot follows that -- so an unreachable ATCF source (which
+        just looks like "no storms") would otherwise stay green forever. The pass still
+        completes first, so storms from the sources that DID work are upserted. Required
+        sources: NHC and the current-year JTWC folder; the speculative extra year folders
+        (see _jtwc_year_urls) may legitimately not exist yet.
+        """
+        failed = []
+        self._collect(failed)
+        if failed:
+            raise RuntimeError("Storms source unreachable: " + ", ".join(failed))
+
+    def _collect(self, failed) -> None:
         now_utc = datetime.now(timezone.utc)
         nhc_fst = self.datasource_url("nhc")
         nhc_btk = nhc_fst.replace("fst", "btk")
@@ -384,11 +402,18 @@ class StormsCollector(CollectorBase):
 
         self.storm_adapter.prune_expired_storms(expiry_days)
 
-        sources = [(url, JTWC_BASINS) for url in self._jtwc_year_urls(now_utc)]
+        jtwc_urls = self._jtwc_year_urls(now_utc)
+        sources = [(url, JTWC_BASINS) for url in jtwc_urls]
         sources.append((nhc_btk, None))
+        required = {*jtwc_urls[:1], nhc_btk}  # current-year JTWC folder + NHC
         b_decks = []
         for url, basins in sources:
-            for f in self._get_file_list(url):
+            files = self._get_file_list(url)
+            if files is None:
+                if url in required:
+                    failed.append(url)
+                continue
+            for f in files:
                 name = f.lower()
                 if not (name.startswith("b") and name.endswith(".dat")):
                     continue
