@@ -46,14 +46,19 @@ class StormsCollector(CollectorBase):
 
     def _jtwc_year_urls(self, now_utc):
         """The "jtwc" datasource is the RAL b-deck root, which holds one sub-directory per
-        year. Current year, plus the previous one in early January so a storm that
-        straddles New Year keeps updating."""
+        year. Besides the current year: the previous one in early January (so a storm
+        straddling New Year keeps updating), and the NEXT one from July, because the
+        Southern Hemisphere season starting then is filed under the year it ends in
+        (e.g. Dec 2026's cyclone Yani is bsh072027). Next year's folder doesn't exist
+        before July, so it isn't requested earlier (a 404 each cycle would be noise)."""
         base = self.datasource_url("jtwc")
         if not base:
             return []
         years = [now_utc.year]
         if now_utc.month == 1:
             years.append(now_utc.year - 1)
+        if now_utc.month >= 7:
+            years.append(now_utc.year + 1)
         return [f"{base.rstrip('/')}/{y}/" for y in years]
 
     def has_new_data(self) -> bool:
