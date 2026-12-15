@@ -37,3 +37,23 @@ def test_source_url_none_when_neither_configured():
     c = make_collector()
 
     assert c.source_url() is None
+
+
+def test_jtwc_year_urls_append_current_year_and_prior_in_january():
+    from datetime import datetime, timezone
+
+    c = make_collector(jtwc_url="https://jtwc.example/bdecks/")
+
+    assert c._jtwc_year_urls(datetime(2026, 12, 15, tzinfo=timezone.utc)) == [
+        "https://jtwc.example/bdecks/2026/"
+    ]
+    assert c._jtwc_year_urls(datetime(2027, 1, 2, tzinfo=timezone.utc)) == [
+        "https://jtwc.example/bdecks/2027/",
+        "https://jtwc.example/bdecks/2026/",
+    ]
+
+
+def test_jtwc_year_urls_empty_when_unconfigured():
+    from datetime import datetime, timezone
+
+    assert make_collector()._jtwc_year_urls(datetime.now(timezone.utc)) == []

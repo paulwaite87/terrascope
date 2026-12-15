@@ -4,9 +4,15 @@
 Pure data (no render): scrapes ATCF b-deck/a-deck files, builds tracks + forecast cones,
 and upserts storms. The frontend reads them via the /api/storms route.
 
-HEAD check: both ATCF source directories (JTWC and NHC) are served via standard HTTP and
-carry Last-Modified headers that update when files are added or changed. We skip the
-directory scrape entirely if neither directory has changed since the last run.
+Sources: NHC's own ATCF server (Atlantic/East+Central Pacific b-decks and official
+forecasts) and the UCAR RAL Tropical Cyclone Guidance Project's open b-deck mirror, used
+for the JTWC basins (WP/SH/IO) now that the old NOAA SSD JTWC mirror is gone. The RAL mirror
+carries JTWC best-track b-decks only -- its a-decks hold model guidance, not JTWC's official
+forecast -- so JTWC-basin storms have a track but no forecast cone.
+
+HEAD check: we HEAD both directory URLs and skip the scrape if neither reports a changed
+ETag/Last-Modified. A server that sends neither (e.g. Apache autoindex) always counts as
+changed.
 """
 import logging
 import math
@@ -18,6 +24,10 @@ from terrascope.collectors.base import CollectorBase
 from terrascope.db.storm_adapter import StormAdapter
 
 logger = logging.getLogger(__name__)
+
+# ATCF basin prefixes served by the "jtwc" datasource (UCAR RAL mirror). RAL's b-deck
+# directories also hold AL/EP/CP files that NHC already provides -- skip those duplicates.
+JTWC_BASINS = ("wp", "sh", "io")
 
 
 class StormsCollector(CollectorBase):
@@ -34,12 +44,24 @@ class StormsCollector(CollectorBase):
         overridden here to try both, JTWC first as the primary source shown."""
         return self.datasource_url("jtwc") or self.datasource_url("nhc") or None
 
+    def _jtwc_year_urls(self, now_utc):
+        """The "jtwc" datasource is the RAL b-deck root, which holds one sub-directory per
+        year. Current year, plus the previous one in early January so a storm that
+        straddles New Year keeps updating."""
+        base = self.datasource_url("jtwc")
+        if not base:
+            return []
+        years = [now_utc.year]
+        if now_utc.month == 1:
+            years.append(now_utc.year - 1)
+        return [f"{base.rstrip('/')}/{y}/" for y in years]
+
     def has_new_data(self) -> bool:
         """HEAD both ATCF directory URLs; skip if neither has changed."""
-        jtwc = self.datasource_url("jtwc")
+        jtwc = self._jtwc_year_urls(datetime.now(timezone.utc))
         nhc = self.datasource_url("nhc")
         changed = False
-        for url in filter(None, [jtwc, nhc]):
+        for url in filter(None, [*jtwc, nhc]):
             result = self._head_changed(url)
             if result is None or result:
                 changed = True  # failed or changed → be conservative
@@ -234,20 +256,25 @@ class StormsCollector(CollectorBase):
         return left_points + right_points[::-1] + [left_points[0]]
 
     def collect(self) -> None:
-        jtwc = self.datasource_url("jtwc")
+        now_utc = datetime.now(timezone.utc)
         nhc_fst = self.datasource_url("nhc")
         nhc_btk = nhc_fst.replace("fst", "btk")
         expiry_days = self.settings.get("expiry_days", 4)
 
         self.storm_adapter.prune_expired_storms(expiry_days)
 
+        sources = [(url, JTWC_BASINS) for url in self._jtwc_year_urls(now_utc)]
+        sources.append((nhc_btk, None))
         b_decks = []
-        for url in [jtwc, nhc_btk]:
+        for url, basins in sources:
             for f in self._get_file_list(url):
-                if f.lower().startswith("b") and f.lower().endswith(".dat"):
-                    b_decks.append(url.rstrip("/") + "/" + f)
+                name = f.lower()
+                if not (name.startswith("b") and name.endswith(".dat")):
+                    continue
+                if basins and name[1:3] not in basins:
+                    continue
+                b_decks.append(url.rstrip("/") + "/" + f)
 
-        now_utc = datetime.now(timezone.utc)
         active_storms = []
 
         for b_url in b_decks:
@@ -280,15 +307,12 @@ class StormsCollector(CollectorBase):
             filename = storm["b_url"].split("/")[-1]
             core_id = filename[1:].replace(".dat", "")
 
+            # Only NHC publishes an official forecast we can read (see module docstring).
             fcst_pts = []
-            for a_url in [
-                jtwc.rstrip("/") + "/a" + core_id + ".dat",
-                nhc_fst.rstrip("/") + "/" + core_id + ".fst",
-            ]:
-                fcst_pts = self._parse_a_deck(a_url, sid)
-                if fcst_pts:
-                    logger.info(f"Storms: matched official forecast for {sid}.")
-                    break
+            if storm["b_url"].startswith(nhc_btk):
+                fcst_pts = self._parse_a_deck(nhc_fst.rstrip("/") + "/" + core_id + ".fst", sid)
+            if fcst_pts:
+                logger.info(f"Storms: matched official forecast for {sid}.")
 
             full_track = storm["track"] + fcst_pts
             current_pt = [p for p in full_track if p.get("TYPE") == "CURRENT"]

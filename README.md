@@ -446,7 +446,10 @@ To get the data we scan two sources:
 * JTWC (Joint Typhoon Warning Center): This is a joint U.S. Navy and Air Force
     command responsible for tracking tropical cyclones everywhere else on Earth
     including the Western North Pacific (typhoons), the Indian Ocean, and the
-    Southern Hemisphere.
+    Southern Hemisphere. NOAA's old SSD mirror of JTWC's data has been
+    decommissioned, so we read JTWC's best-track files from the UCAR RAL Tropical
+    Cyclone Guidance Project's open mirror instead. It carries no JTWC official
+    forecast, so these storms show their track but no forecast cone.
 
 The major advantage of the ATCF (Automated Tropical Cyclone Forecast) system is
 that it's a shared standard. Even though the NHC and JTWC are entirely different
