@@ -8,7 +8,8 @@ Sources: NHC's own ATCF server (Atlantic/East+Central Pacific b-decks and offici
 forecasts) and the UCAR RAL Tropical Cyclone Guidance Project's open b-deck mirror, used
 for the JTWC basins (WP/SH/IO) now that the old NOAA SSD JTWC mirror is gone. The RAL mirror
 carries JTWC best-track b-decks only -- its a-decks hold model guidance, not JTWC's official
-forecast -- so JTWC-basin storms have a track but no forecast cone.
+forecast -- so for those storms the forecast track and cone come from GDACS instead (matched
+by storm name; see gdacs_forecast_for). A storm GDACS doesn't carry has a track but no cone.
 
 HEAD check: we HEAD both directory URLs and skip the scrape if neither reports a changed
 ETag/Last-Modified. A server that sends neither (e.g. Apache autoindex) always counts as
@@ -16,6 +17,7 @@ changed.
 """
 import logging
 import math
+import re
 from datetime import datetime, timedelta, timezone
 
 from bs4 import BeautifulSoup
@@ -28,6 +30,72 @@ logger = logging.getLogger(__name__)
 # ATCF basin prefixes served by the "jtwc" datasource (UCAR RAL mirror). RAL's b-deck
 # directories also hold AL/EP/CP files that NHC already provides -- skip those duplicates.
 JTWC_BASINS = ("wp", "sh", "io")
+
+# How far (degrees, per axis) a GDACS event may sit from a b-deck's latest position and
+# still count as the same storm -- guards against a name reused in another basin. Loose,
+# since GDACS's position can lag the b-deck by a full advisory.
+GDACS_MATCH_DEG = 10.0
+
+
+def gdacs_storm_name(gdacs_name: str | None) -> str | None:
+    """"Tropical Cyclone YANI-26" -> "YANI" (the b-deck's NAME). None if unparseable."""
+    m = re.match(r"^(?:Tropical Cyclone\s+)?(.+?)-\d{2}$", (gdacs_name or "").strip())
+    return m.group(1).upper() if m else None
+
+
+def _ring_centre(ring):
+    pts = ring[:-1] if len(ring) > 1 and ring[0] == ring[-1] else ring
+    return sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts)
+
+
+def parse_gdacs_forecast(geometry: dict, sid: str):
+    """One GDACS TC geometry FeatureCollection -> (forecast_points, cone_vertices).
+
+    The cone is the "Poly_Cones" polygon's outer ring. Track positions are the centres
+    of the "Point_Polygon_Point_N" wind-radii circles; each carries a `key` of
+    MMDDHH00 (UTC), and the advisory time is the features' `polygondate`. Points at or
+    before the advisory are observed history, so they're dropped. Intensity isn't in
+    GDACS's geometry, so WIND_KT/PRESSURE_HPA/CATEGORY are None.
+    """
+    cone = []
+    advisory = None
+    keyed = []
+    for f in geometry.get("features", []):
+        props, geom = f.get("properties", {}), f.get("geometry")
+        if not geom:
+            continue
+        if advisory is None and props.get("polygondate"):
+            advisory = datetime.fromisoformat(props["polygondate"]).replace(tzinfo=timezone.utc)
+        cls = props.get("Class", "")
+        if cls == "Poly_Cones":
+            cone = [tuple(c) for c in geom["coordinates"][0]]
+        elif cls.startswith("Point_Polygon_Point") and props.get("key"):
+            keyed.append((props["key"], _ring_centre(geom["coordinates"][0])))
+    if advisory is None:
+        return [], cone
+
+    pts = []
+    for key, (lon, lat) in keyed:
+        month, day, hour = int(key[0:2]), int(key[2:4]), int(key[4:6])
+        year = advisory.year + (1 if month < advisory.month - 6 else 0)
+        when = datetime(year, month, day, hour, tzinfo=timezone.utc)
+        tau = int((when - advisory).total_seconds() // 3600)
+        if tau <= 0:
+            continue
+        pts.append(
+            {
+                "SID": sid,
+                "LAT": lat,
+                "LON": lon,
+                "TIME": when,
+                "TYPE": "FORECAST",
+                "TAU": tau,
+                "WIND_KT": None,
+                "PRESSURE_HPA": None,
+                "CATEGORY": None,
+            }
+        )
+    return sorted(pts, key=lambda p: p["TAU"]), cone
 
 
 class StormsCollector(CollectorBase):
@@ -260,6 +328,54 @@ class StormsCollector(CollectorBase):
 
         return left_points + right_points[::-1] + [left_points[0]]
 
+    def _gdacs_events(self, expiry_days):
+        """GDACS tropical-cyclone events from the last `expiry_days`, or [] if GDACS is
+        unconfigured or unreachable (the API is slow, hence the long timeout)."""
+        url = self.datasource_url("gdacs")
+        if not url:
+            return []
+        today = datetime.now(timezone.utc).date()
+        r = self._get(
+            url,
+            timeout=60,
+            params={
+                "eventlist": "TC",
+                "alertlevel": "Green;Orange;Red",
+                "fromdate": (today - timedelta(days=expiry_days)).isoformat(),
+                "todate": today.isoformat(),
+            },
+        )
+        try:
+            return r.json()["features"] if r is not None else []
+        except Exception as e:
+            logger.debug(f"Storms: unreadable GDACS event list: {e}")
+            return []
+
+    def gdacs_forecast_for(self, storm, events):
+        """(forecast_points, cone_vertices) for a JTWC-basin storm from the GDACS `events`
+        feature list, matched on name plus proximity to the storm's latest position;
+        ([], []) when GDACS has no such storm."""
+        last = storm["track"][-1]
+        for feature in events:
+            props = feature["properties"]
+            if gdacs_storm_name(props.get("name")) != (storm["name"] or "").upper():
+                continue
+            lon, lat = feature["geometry"]["coordinates"]
+            if abs(lat - last["LAT"]) > GDACS_MATCH_DEG or abs(lon - last["LON"]) > GDACS_MATCH_DEG:
+                continue
+            geometry_url = (props.get("url") or {}).get("geometry")
+            r = self._get(geometry_url, timeout=90) if geometry_url else None
+            if r is None:
+                return [], []
+            try:
+                pts, cone = parse_gdacs_forecast(r.json(), storm["sid"])
+            except Exception as e:
+                logger.debug(f"Storms: unreadable GDACS geometry for {storm['sid']}: {e}")
+                return [], []
+            observed = last["TIME"]
+            return [p for p in pts if p["TIME"] > observed], cone
+        return [], []
+
     def collect(self) -> None:
         now_utc = datetime.now(timezone.utc)
         nhc_fst = self.datasource_url("nhc")
@@ -307,22 +423,29 @@ class StormsCollector(CollectorBase):
             logger.info("Storms: no active storms within expiry window.")
             return
 
+        gdacs_events = None  # fetched lazily, once, and only if a JTWC-basin storm is active
+
         for storm in active_storms:
             sid = storm["sid"]
             filename = storm["b_url"].split("/")[-1]
             core_id = filename[1:].replace(".dat", "")
 
-            # Only NHC publishes an official forecast we can read (see module docstring).
-            fcst_pts = []
+            cone_vertices = []
             if storm["b_url"].startswith(nhc_btk):
                 fcst_pts = self._parse_a_deck(nhc_fst.rstrip("/") + "/" + core_id + ".fst", sid)
-            if fcst_pts:
-                logger.info(f"Storms: matched official forecast for {sid}.")
+                if fcst_pts:
+                    logger.info(f"Storms: matched official forecast for {sid}.")
+            else:
+                if gdacs_events is None:
+                    gdacs_events = self._gdacs_events(expiry_days)
+                fcst_pts, cone_vertices = self.gdacs_forecast_for(storm, gdacs_events)
+                if fcst_pts:
+                    logger.info(f"Storms: matched GDACS forecast for {sid}.")
 
             full_track = storm["track"] + fcst_pts
-            current_pt = [p for p in full_track if p.get("TYPE") == "CURRENT"]
-            cone_input = current_pt + fcst_pts if fcst_pts else []
-            cone_vertices = self._build_cone_polygons(cone_input) if cone_input else []
+            if fcst_pts and not cone_vertices:
+                current_pt = [p for p in full_track if p.get("TYPE") == "CURRENT"]
+                cone_vertices = self._build_cone_polygons(current_pt + fcst_pts)
 
             self.storm_adapter.update_storm(
                 sid=sid,

@@ -449,7 +449,8 @@ To get the data we scan two sources:
     Southern Hemisphere. NOAA's old SSD mirror of JTWC's data has been
     decommissioned, so we read JTWC's best-track files from the UCAR RAL Tropical
     Cyclone Guidance Project's open mirror instead. It carries no JTWC official
-    forecast, so these storms show their track but no forecast cone.
+    forecast, so for these storms the forecast track and cone are taken from GDACS
+    (matched by storm name), and a storm GDACS doesn't list shows its track only.
 
 The major advantage of the ATCF (Automated Tropical Cyclone Forecast) system is
 that it's a shared standard. Even though the NHC and JTWC are entirely different
