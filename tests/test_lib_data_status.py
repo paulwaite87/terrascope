@@ -374,3 +374,32 @@ def test_freshness_data_status_can_ignore_enabled_for_next_update():
 
     assert result["enabled"] is False
     assert result["next_update"] is not None
+
+
+def test_resolve_datasource_url_remaps_the_decommissioned_jtwc_mirror():
+    config = MagicMock()
+    config.get_setting.return_value = {
+        "jtwc": "https://www.ssd.noaa.gov/PS/TROP/DATA/ATCF/JTWC/"
+    }
+
+    assert (
+        resolve_datasource_url(config, "jtwc")
+        == "https://hurricanes.ral.ucar.edu/repository/data/bdecks_open"
+    )
+
+
+def test_resolve_datasource_url_leaves_a_user_chosen_jtwc_url_alone():
+    config = MagicMock()
+    config.get_setting.return_value = {"jtwc": "https://mirror.example/jtwc/"}
+
+    assert resolve_datasource_url(config, "jtwc") == "https://mirror.example/jtwc"
+
+
+def test_resolve_datasource_url_only_remaps_under_the_matching_key():
+    config = MagicMock()
+    config.get_setting.return_value = {"other": "https://www.ssd.noaa.gov/PS/TROP/DATA/ATCF/JTWC/"}
+
+    assert (
+        resolve_datasource_url(config, "other")
+        == "https://www.ssd.noaa.gov/PS/TROP/DATA/ATCF/JTWC"
+    )

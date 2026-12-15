@@ -186,6 +186,22 @@ def build_status(
     }
 
 
+# Stored datasource URLs known to be dead, mapped to their replacement, as
+# {key: {dead_url_without_trailing_slash: replacement}}. Applied when a URL is READ, not
+# in tools/sync_config.py: a config sync never overwrites an existing value, and installs
+# that update via `terrascope.sh update` (pull + up, no repo checkout) never run it at
+# all -- so a live config written before the move would otherwise keep the dead URL
+# forever. Only an exact match is remapped; a URL the user has changed is left alone.
+LEGACY_DATASOURCE_URLS = {
+    # NOAA SSD's JTWC ATCF mirror was decommissioned; see collectors/storms.py.
+    "jtwc": {
+        "https://www.ssd.noaa.gov/PS/TROP/DATA/ATCF/JTWC": (
+            "https://hurricanes.ral.ucar.edu/repository/data/bdecks_open"
+        ),
+    },
+}
+
+
 def resolve_datasource_url(config, key: str) -> str:
     """The configured data_collector.datasources[key] base URL, or "" if unset.
 
@@ -195,7 +211,8 @@ def resolve_datasource_url(config, key: str) -> str:
     call self.datasource_url(key) directly, with an explicit key not necessarily equal
     to self.datasource_key)."""
     datasources = config.get_setting("data_collector", "datasources", {}) or {}
-    return (datasources.get(key) or "").rstrip("/")
+    url = (datasources.get(key) or "").rstrip("/")
+    return LEGACY_DATASOURCE_URLS.get(key, {}).get(url, url)
 
 
 def resolve_source_url(config, datasource_key: str) -> str | None:
